@@ -42,6 +42,7 @@ import os
 import re
 import shutil
 import sys
+import tempfile
 import xml.etree.ElementTree as ET
 from dataclasses import dataclass, field
 from typing import Optional
@@ -50,6 +51,17 @@ from typing import Optional
 # is self-contained. Kept in sync with breakbeat's engine/canonical_names.json.
 _HERE = os.path.dirname(os.path.abspath(__file__))
 _CANONICAL_PATH = os.path.join(_HERE, "canonical_names.json")
+
+# Keep the standalone converter on the same hostile-input contract as the
+# maintained Breakbeat Ripper ADG reader.  These are intentionally generous
+# for legitimate Ableton racks while preventing compressed/XML input from
+# consuming unbounded memory.
+MAX_ADG_UNCOMPRESSED_BYTES = 512 * 1024 * 1024
+MAX_ADG_EXPANSION_RATIO = 1000
+MIN_ADG_UNCOMPRESSED_ALLOWANCE = 64 * 1024
+MAX_ADG_XML_DEPTH = 200
+MAX_ADG_XML_NODES = 2_000_000
+_READ_CHUNK_BYTES = 1024 * 1024
 
 
 # ---------------------------------------------------------------------------
@@ -94,13 +106,20 @@ _RULES: list[tuple[str, list[str]]] = [
 ]
 
 
-def _load_canonical() -> set[str]:
+def _load_canonical(path: str = _CANONICAL_PATH) -> set[str]:
     try:
-        with open(_CANONICAL_PATH) as f:
+        with open(path, encoding="utf-8") as f:
             data = json.load(f)
-        return set(data.get("canonical", []))
-    except Exception:
-        return set()
+    except (OSError, json.JSONDecodeError) as exc:
+        raise RuntimeError(f"cannot load canonical articulation names: {exc}") from exc
+    values = data.get("canonical") if isinstance(data, dict) else None
+    if (
+        not isinstance(values, list)
+        or not values
+        or any(not isinstance(value, str) or not value for value in values)
+    ):
+        raise RuntimeError("canonical_names.json has no valid canonical name list")
+    return set(values)
 
 
 _CANONICAL = _load_canonical()
@@ -192,19 +211,67 @@ def _decode_receiving_note(raw: Optional[str]) -> int:
     return max(0, min(127, note))
 
 
-def _read_adg_xml(path: str) -> ET.Element:
-    """.adg files are gzip-compressed XML. A handful of older/edited files
-    are stored as plain XML — fall back to that if gunzip fails."""
+def _read_adg_xml(
+    path: str,
+    *,
+    max_uncompressed_bytes: int = MAX_ADG_UNCOMPRESSED_BYTES,
+    max_expansion_ratio: int = MAX_ADG_EXPANSION_RATIO,
+    min_uncompressed_allowance: int = MIN_ADG_UNCOMPRESSED_ALLOWANCE,
+    max_depth: int = MAX_ADG_XML_DEPTH,
+    max_nodes: int = MAX_ADG_XML_NODES,
+) -> ET.Element:
+    """Parse gzip-compressed or plain ADG XML through bounded streaming."""
     with open(path, "rb") as f:
         head = f.read(2)
-    raw: bytes
-    if head == b"\x1f\x8b":
-        with gzip.open(path, "rb") as gz:
-            raw = gz.read()
-    else:
-        with open(path, "rb") as f:
-            raw = f.read()
-    return ET.fromstring(raw)
+    is_gzip = head == b"\x1f\x8b"
+    source_bytes = os.path.getsize(path)
+    parser = ET.XMLPullParser(events=("start", "end"))
+    root: Optional[ET.Element] = None
+    depth = 0
+    node_count = 0
+    uncompressed_bytes = 0
+    opener = gzip.open if is_gzip else open
+
+    try:
+        with opener(path, "rb") as source:
+            while chunk := source.read(_READ_CHUNK_BYTES):
+                uncompressed_bytes += len(chunk)
+                if uncompressed_bytes > max_uncompressed_bytes:
+                    raise ValueError(
+                        f"ADG expands past {max_uncompressed_bytes} bytes"
+                    )
+                if is_gzip:
+                    ratio_ceiling = max(
+                        source_bytes * max_expansion_ratio,
+                        min_uncompressed_allowance,
+                    )
+                    if uncompressed_bytes > ratio_ceiling:
+                        raise ValueError(
+                            f"ADG expansion exceeds {max_expansion_ratio}x compressed size"
+                        )
+
+                parser.feed(chunk)
+                for event, element in parser.read_events():
+                    if event == "start":
+                        depth += 1
+                        node_count += 1
+                        if root is None:
+                            root = element
+                        if depth > max_depth:
+                            raise ValueError(
+                                f"ADG XML nesting exceeds depth {max_depth}"
+                            )
+                        if node_count > max_nodes:
+                            raise ValueError(f"ADG XML exceeds {max_nodes} nodes")
+                    else:
+                        depth -= 1
+        parser.close()
+    except (gzip.BadGzipFile, EOFError) as exc:
+        raise ValueError("ADG gzip stream is invalid or truncated") from exc
+
+    if root is None:
+        raise ValueError("ADG XML is empty")
+    return root
 
 
 def _velocity_range(part) -> tuple[int, int]:
@@ -328,18 +395,32 @@ class SampleResolver:
         self.adg_dir = os.path.dirname(os.path.abspath(adg_path))
         self.samples_dir = os.path.expanduser(samples_dir) if samples_dir else None
         self._index: Optional[dict[str, str]] = None
+        self._ambiguous_basenames: set[str] = set()
 
     def _basename_index(self) -> dict[str, str]:
         if self._index is not None:
             return self._index
         idx: dict[str, str] = {}
         if self.samples_dir and os.path.isdir(self.samples_dir):
-            for dirpath, _dirs, files in os.walk(self.samples_dir):
-                for fn in files:
-                    # First match wins; don't clobber with deeper dupes.
-                    idx.setdefault(fn.lower(), os.path.join(dirpath, fn))
+            for dirpath, dirs, files in os.walk(self.samples_dir):
+                dirs.sort()
+                for filename in sorted(files):
+                    key = filename.lower()
+                    candidate = os.path.join(dirpath, filename)
+                    if key in idx:
+                        idx.pop(key)
+                        self._ambiguous_basenames.add(key)
+                    elif key not in self._ambiguous_basenames:
+                        idx[key] = candidate
         self._index = idx
         return idx
+
+    def failure_reason(self, zone: SampleZone) -> str:
+        basename = os.path.basename(zone.path) if zone.path else zone.name
+        self._basename_index()
+        if basename and basename.lower() in self._ambiguous_basenames:
+            return f"sample '{zone.name}' matches multiple files under --samples-dir"
+        return f"sample '{zone.name}' not found on disk"
 
     def resolve(self, zone: SampleZone) -> Optional[str]:
         # 1. Absolute path recorded by Live, if it still exists.
@@ -379,6 +460,21 @@ class SampleResolver:
 def _safe_id(name: str) -> str:
     s = _normalize(name)
     return s or "pad"
+
+
+def _validated_kit_name(name: str) -> str:
+    """Return a display/directory name that cannot escape the output root."""
+    value = name.strip()
+    if (
+        not value
+        or value in {".", ".."}
+        or os.path.isabs(value)
+        or "/" in value
+        or "\\" in value
+        or any(ord(char) < 32 for char in value)
+    ):
+        raise ValueError("kit name must be one non-empty folder name")
+    return value
 
 
 def _dedupe_id(base: str, used: set[str]) -> str:
@@ -437,19 +533,38 @@ def build_kit(pads: list[Pad], resolver: SampleResolver, kit_name: str,
         # Group zones into velocity layers, low → high (engine expects
         # ascending order; it keeps the loudest N when filtering).
         zones = sorted(pad.zones, key=lambda z: (z.vel_min, z.vel_max))
-        layers: list[dict] = []
-        resolved_any = False
-
-        for z in zones:
-            src = resolver.resolve(z)
-            if not src:
-                warnings.append(f"pad '{pad.name}': sample '{z.name}' not found on disk — zone skipped")
-                continue
-            resolved_any = True
-            if reference:
-                sample_ref = os.path.abspath(src)
+        resolved_zones: list[tuple[SampleZone, str]] = []
+        for zone in zones:
+            source = resolver.resolve(zone)
+            if source:
+                resolved_zones.append((zone, os.path.abspath(source)))
             else:
-                fn = os.path.basename(src)
+                warnings.append(
+                    f"pad '{pad.name}': {resolver.failure_reason(zone)} — zone skipped"
+                )
+
+        if not resolved_zones:
+            warnings.append(f"pad '{pad.name}' (note {pad.receiving_note}): no resolvable samples — skipped")
+            continue
+
+        reference_root: Optional[str] = None
+        if reference:
+            try:
+                reference_root = os.path.commonpath(
+                    [os.path.dirname(source) for _zone, source in resolved_zones]
+                )
+            except ValueError as exc:
+                raise ValueError(
+                    f"pad '{pad.name}' references samples on incompatible volumes"
+                ) from exc
+
+        layers: list[dict] = []
+        for zone, source in resolved_zones:
+            if reference:
+                assert reference_root is not None
+                sample_ref = os.path.relpath(source, reference_root).replace(os.sep, "/")
+            else:
+                fn = os.path.basename(source)
                 # Namespace by articulation to avoid cross-pad collisions.
                 safe_fn = f"{art_id}__{fn}"
                 if safe_fn in used_filenames:
@@ -459,18 +574,14 @@ def build_kit(pads: list[Pad], resolver: SampleResolver, kit_name: str,
                         k += 1
                     safe_fn = f"{stem}_{k}{ext}"
                 used_filenames.add(safe_fn)
-                copy_plan.append((src, safe_fn))
+                copy_plan.append((source, safe_fn))
                 sample_ref = safe_fn
 
             layers.append({
-                "velocityMin": z.vel_min,
-                "velocityMax": z.vel_max,
+                "velocityMin": zone.vel_min,
+                "velocityMax": zone.vel_max,
                 "samples": [sample_ref],
             })
-
-        if not resolved_any or not layers:
-            warnings.append(f"pad '{pad.name}' (note {pad.receiving_note}): no resolvable samples — skipped")
-            continue
 
         if pad.receiving_note in used_notes:
             warnings.append(
@@ -483,12 +594,13 @@ def build_kit(pads: list[Pad], resolver: SampleResolver, kit_name: str,
             "name": pad.name or art_id,
             "group": _group_for(canonical),
             "midiNote": pad.receiving_note,
-            "layers": layers,
         }
         if reference:
-            # sourcePath applies at articulation scope; layers hold absolute refs.
-            art["sourcePath"] = os.path.dirname(os.path.abspath(
-                resolver.resolve(zones[0]) or ""))
+            # Breakbeat joins sourcePath + each layer sample.  Store relative
+            # names here; an absolute layer value would be concatenated and
+            # produce an invalid path in the C loader.
+            art["sourcePath"] = reference_root
+        art["layers"] = layers
         v4_artics[art_id] = art
 
     manifest = {
@@ -533,7 +645,9 @@ def cmd_convert(args) -> int:
         print("No Drum Rack pads found — nothing to convert.", file=sys.stderr)
         return 1
 
-    kit_name = args.name or os.path.splitext(os.path.basename(adg_path))[0]
+    kit_name = _validated_kit_name(
+        args.name or os.path.splitext(os.path.basename(adg_path))[0]
+    )
     resolver = SampleResolver(adg_path, args.samples_dir)
     manifest, copy_plan, warnings = build_kit(pads, resolver, kit_name, args.reference)
 
@@ -547,19 +661,44 @@ def cmd_convert(args) -> int:
 
     out_root = os.path.abspath(args.output)
     kit_dir = os.path.join(out_root, kit_name)
-    samples_dir = os.path.join(kit_dir, "samples")
-    os.makedirs(samples_dir, exist_ok=True)
-
+    os.makedirs(out_root, exist_ok=True)
+    stage_dir = tempfile.mkdtemp(prefix=f".{_safe_id(kit_name)}.stage-", dir=out_root)
+    backup_path = stage_dir + ".previous"
     copied = 0
-    for src, dest_fn in copy_plan:
-        dest = os.path.join(samples_dir, dest_fn)
-        if not os.path.exists(dest):
-            shutil.copy2(src, dest)
+    published = False
+
+    try:
+        samples_dir = os.path.join(stage_dir, "samples")
+        os.makedirs(samples_dir)
+        for src, dest_fn in copy_plan:
+            shutil.copy2(src, os.path.join(samples_dir, dest_fn))
             copied += 1
 
-    manifest_path = os.path.join(kit_dir, "manifest.json")
-    with open(manifest_path, "w") as f:
-        json.dump(manifest, f, indent=2)
+        manifest_path = os.path.join(stage_dir, "manifest.json")
+        with open(manifest_path, "w") as f:
+            json.dump(manifest, f, indent=2)
+            f.flush()
+            os.fsync(f.fileno())
+
+        had_previous = os.path.lexists(kit_dir)
+        if had_previous:
+            os.replace(kit_dir, backup_path)
+        try:
+            os.replace(stage_dir, kit_dir)
+            published = True
+        except Exception:
+            if had_previous and os.path.lexists(backup_path):
+                os.replace(backup_path, kit_dir)
+            raise
+
+        if had_previous:
+            if os.path.isdir(backup_path) and not os.path.islink(backup_path):
+                shutil.rmtree(backup_path)
+            else:
+                os.unlink(backup_path)
+    finally:
+        if not published and os.path.isdir(stage_dir):
+            shutil.rmtree(stage_dir)
 
     print(f"Kit written: {kit_dir}")
     print(f"  articulations : {len(manifest['articulations'])}")
@@ -605,6 +744,9 @@ def main(argv=None) -> int:
         return 2
     except FileNotFoundError as e:
         print(f"File not found: {e}", file=sys.stderr)
+        return 2
+    except (OSError, ValueError) as e:
+        print(f"Conversion failed: {e}", file=sys.stderr)
         return 2
 
 

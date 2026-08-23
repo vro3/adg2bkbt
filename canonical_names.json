@@ -1,5 +1,5 @@
 {
-  "_comment": "Canonical articulation names for Breakbeat. Every DrumRipper folder name maps to one of these. Used by kit builder auto-populate rename step. Non-canonical articulations get prefixed x_ (e.g. x_flexi_1_hit_b) — available in kit but skipped by auto-mapping.",
+  "_comment": "Canonical articulation names for Breakbeat. Every source export folder name maps to one of these. Used by kit builder auto-populate rename step. Non-canonical articulations get prefixed x_ (e.g. x_flexi_1_hit_b) — available in kit but skipped by auto-mapping.",
 
   "canonical": [
     "kick",
